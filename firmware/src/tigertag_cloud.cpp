@@ -892,7 +892,11 @@ bool ttcloud::syncNow(String& summary) {
         // "the account moved this printer" from "the account still says what
         // it said, and the device has since found better".
         String na  = (i < n) ? (gotKept[i] && was ? was->a : got[i].host) : String();
-        bool   nv  = was ? was->v : false;
+        // A Klipper printer new to this device arrives switched ON: Moonraker
+        // takes any number of clients and one costs 5 of the load budget's
+        // slots, so there is nothing to protect by leaving it off - and a
+        // printer Studio's sync makes look new must not silently drop out.
+        bool   nv  = was ? was->v : (i < n && got[i].type == PT_KLIPPER);
         if (was) {
             // The account owns a printer's name, serial, access code and the
             // three Anycubic fields: nothing on the device writes them any
@@ -914,11 +918,11 @@ bool ttcloud::syncNow(String& summary) {
                 if (was->h.length()) nh = was->h;
             }
         }
-        // A printer new to this device arrives switched off, as on the first
-        // boot: it would otherwise take load slots nobody chose to spend.
+        // Any other printer new to this device arrives switched off, as on the
+        // first boot: it would otherwise take load slots nobody chose to spend.
         if (i < n && !was)
-            Serial.printf("[account]   new on this device: '%s' - arrives switched off\n",
-                          nn.c_str());
+            Serial.printf("[account]   new on this device: '%s' - arrives switched %s\n",
+                          nn.c_str(), nv ? "on" : "off");
 
         if (nt != at.t || nn != at.n || nh != at.h || ns != at.s || nc != at.c ||
             nd != at.d || nu != at.u || nm2 != at.m || nk != at.k || na != at.a ||
