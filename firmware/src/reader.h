@@ -65,6 +65,10 @@ struct TagInfo {
     uint8_t  c3r = 0, c3g = 0, c3b = 0, c3a = 0;
     uint16_t tdRaw = 0;                  // HueForge transmission distance x10
     String   message;                    // custom text, ASCII-filtered for the panel
+    // The same text as written, UTF-8 and unfiltered. On a TigerTag+ spool this
+    // slot is the colour's name ("Satin Black"); printers that keep a name,
+    // like Klipper's TIGERTAG_SPOOL macro, get this one rather than the panel's.
+    String   messageUtf8;
 
     // ECDSA-P256 over SHA-256(uid + id_tigertag + id_product), against the
     // public key that ships with the protocol version. Offline, no server.
