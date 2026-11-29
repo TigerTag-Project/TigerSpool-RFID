@@ -306,7 +306,7 @@ works the same way.
 | **Anycubic**<br>Anycubic Kobra 3<br>Anycubic Kobra 3 V2<br>Anycubic Kobra 3 Max<br>Anycubic Kobra 3 Max V2<br>Anycubic Kobra S1<br>Anycubic Kobra X | LAN<br>Cloud | Your choice. **LAN mode**: pair the printer once in AnycubicSlicerNext - its credentials come from there, through Tiger Studio. **Anycubic Cloud**: add it to Tiger Studio in cloud mode; TigerSpool connects beside Tiger Studio without taking its place. |
 | **Elegoo**<br>Elegoo Centauri 2<br>Elegoo Centauri 2 Combo<br>Elegoo Centauri Carbon 2<br>Elegoo Centauri Carbon 2 Combo | LAN | Nothing: the access code comes from your account. |
 | **Snapmaker**<br>Snapmaker U1 | LAN | Nothing. |
-| **Klipper**<br>Any Klipper + Moonraker printer with **AFC** (Box Turtle, OpenCreator on a Creator 5 Pro...) or **Happy Hare** (ERCF, Tradrack...) | LAN | Nothing to install: add it to Tiger Studio as a Klipper printer, with its port and Moonraker API key if it needs one. Without AFC or Happy Hare, Klipper keeps no filament data: the extruders are shown, nothing can be written. |
+| **Klipper**<br>Any Klipper + Moonraker printer with **AFC** (Box Turtle, OpenCreator on a Creator 5 Pro...) or **Happy Hare** (ERCF, Tradrack...) | LAN | Nothing to install: add it to Tiger Studio as a Klipper printer, with its port and Moonraker API key if it needs one. Without AFC or Happy Hare, Klipper keeps no filament data: include [`klipper/tigertag.cfg`](klipper/tigertag.cfg) in `printer.cfg` and each extruder can be written; without it the extruders are shown, nothing can be written. |
 
 </div>
 

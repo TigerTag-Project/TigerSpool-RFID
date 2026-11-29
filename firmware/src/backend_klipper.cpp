@@ -1,12 +1,19 @@
 #include "backend_klipper.h"
 #include "version.h"
+#include "product_api.h"
 #include <WebSocketsClient.h>
 #include <ArduinoJson.h>
 #include <algorithm>
 
 namespace {
     // Request ids, so an answer is routed by what it answers.
-    const int ID_QUERY = 1001, ID_LIST = 1002, ID_IDENTIFY = 1003, ID_SCRIPT = 201;
+    const int ID_QUERY = 1001, ID_LIST = 1002, ID_IDENTIFY = 1003, ID_SUB = 1004, ID_SCRIPT = 201;
+
+    // The macro klipper/tigertag.cfg defines, and the object Moonraker lists it
+    // as - in whatever case printer.cfg spells it, so matched without case and
+    // then queried by the name actually listed (macroObj_).
+    const char MACRO[] = "TIGERTAG_SPOOL";
+    const char MACRO_OBJ[] = "gcode_macro TIGERTAG_SPOOL";
 
     // "#RRGGBB", "RRGGBB" or "RRGGBBAA". Happy Hare may also hold a colour NAME
     // ("red"); like Tiger Studio, that is left unread rather than guessed at.
@@ -36,6 +43,14 @@ namespace {
         return o;
     }
 
+    // Klipper splits an extended command's parameters with shlex: a quote or a
+    // backslash in a brand ("O'Neil") would end the line in an error.
+    String gvq(const String& in) {
+        String o = gv(in);
+        o.replace("'", ""); o.replace("\"", ""); o.replace("\\", "");
+        return o;
+    }
+
     // What a slot shows: gv() turned the label's spaces into '_' on the way
     // out, and the printer hands it back that way. "PLA High Speed" is what
     // the spool says and what the screen should say.
@@ -56,15 +71,28 @@ namespace {
             if (!memcmp(p + i, NEEDLE, n)) return true;
         return false;
     }
+
+    // The one notification read: a change to what this connection subscribed
+    // to (the TIGERTAG_SPOOL macro's spools and the active extruder), so a
+    // spool written by Tiger Studio or a macro shows on the box at once.
+    bool isStatusNotify(const uint8_t* p, size_t len) {
+        static const char NEEDLE[] = "\"method\":\"notify_status_update\"";
+        const size_t n = sizeof(NEEDLE) - 1;
+        const size_t lim = len < 64 ? len : 64;
+        for (size_t i = 0; i + n <= lim; i++)
+            if (!memcmp(p + i, NEEDLE, n)) return true;
+        return false;
+    }
 }
 
 void KlipperBackend::detect(JsonArrayConst objects) {
-    bool mmu = false;
+    bool mmu = false, macro = false;
     int extruders[KMAX]; int nExt = 0;
     int nLane = 0;
     for (JsonVariantConst v : objects) {
         const char* name = v | "";
         if (!strcmp(name, "mmu")) mmu = true;
+        if (!strcasecmp(name, MACRO_OBJ)) { macro = true; macroObj_ = name; }
         // One slot per AFC lane. A unit can publish the same lane twice, as
         // `AFC_stepper <lane>` and `AFC_lane <lane>` (a CANVAS on an OpenCentauri
         // CC1 does): the lane is listed once, in the order first met, and read
@@ -97,7 +125,7 @@ void KlipperBackend::detect(JsonArrayConst objects) {
         nSlots_ = nLane;
         for (int i = 0; i < nLane; i++) snprintf(labels_[i], sizeof(labels_[i]), "%d", i + 1);
     } else {
-        sys_ = SYS_EXTRUDERS;
+        sys_ = macro ? SYS_MACRO : SYS_EXTRUDERS;
         if (!nExt) extruders[nExt++] = 0;
         std::sort(extruders, extruders + nExt);
         nSlots_ = nExt;
@@ -108,8 +136,9 @@ void KlipperBackend::detect(JsonArrayConst objects) {
         }
     }
     Serial.printf("[klipper] %s, %d slot(s)\n",
-                  sys_ == SYS_MMU ? "Happy Hare" : sys_ == SYS_AFC ? "AFC" : "plain extruders", nSlots_);
-    status_ = sys_ == SYS_EXTRUDERS ? "Klipper: no AFC or Happy Hare - slots are read-only"
+                  sys_ == SYS_MMU ? "Happy Hare" : sys_ == SYS_AFC ? "AFC"
+                  : sys_ == SYS_MACRO ? "plain extruders + TIGERTAG_SPOOL" : "plain extruders", nSlots_);
+    status_ = sys_ == SYS_EXTRUDERS ? "Klipper: no AFC, Happy Hare or TIGERTAG_SPOOL - slots are read-only"
                                     : "Klipper: connected";
 }
 
@@ -153,13 +182,39 @@ void KlipperBackend::applyStatus(JsonObjectConst st) {
             s.selected = lane_[i] == cur || (o["tool_loaded"] | false);
         }
         status_ = "Klipper: slots updated";
-    } else if (sys_ == SYS_EXTRUDERS) {
-        const char* active = st["toolhead"]["extruder"] | "";
-        for (int i = 0; i < nSlots_; i++) slots_[i].selected = lane_[i] == active;
+    } else if (sys_ == SYS_EXTRUDERS || sys_ == SYS_MACRO) {
+        // A notification carries only what changed: no toolhead, no change.
+        if (!st["toolhead"].isNull()) {
+            const char* active = st["toolhead"]["extruder"] | "";
+            for (int i = 0; i < nSlots_; i++) slots_[i].selected = lane_[i] == active;
+        }
+        if (sys_ != SYS_MACRO) return;
+        // spools: {"0": {"material": ..., "color": "RRGGBB", "brand": ...}, ...}
+        // keyed by tool number, as the macro stores it.
+        JsonObjectConst sp = st[macroObj_]["spools"];
+        if (sp.isNull()) return;
+        for (int i = 0; i < nSlots_; i++) {
+            SlotState& s = slots_[i];
+            JsonObjectConst o = sp[String(i)];
+            const char* mat = o["material"] | "";
+            s.type  = shown(mat);
+            s.brand = shown(o["brand"] | "");
+            s.known = *mat;
+            s.r = s.g = s.b = 90;
+            if (!o.isNull()) hexRGB(o["color"] | "", s.r, s.g, s.b);
+        }
+        status_ = "Klipper: slots updated";
     }
 }
 
 void KlipperBackend::onMsg(uint8_t* payload, size_t len) {
+    if (sys_ == SYS_MACRO && subscribed_ && isStatusNotify(payload, len)) {
+        JsonDocument n;
+        if (deserializeJson(n, payload, len)) return;
+        JsonObjectConst st = n["params"][0];
+        if (!st.isNull()) applyStatus(st);
+        return;
+    }
     if (isNotify(payload, len)) return;
     JsonDocument d;
     if (deserializeJson(d, payload, len)) return;
@@ -174,7 +229,7 @@ void KlipperBackend::onMsg(uint8_t* payload, size_t len) {
         if (id == ID_IDENTIFY) status_ = "Klipper: API key refused";
         else status_ = String("Klipper: ") + m;
         // The object list may have changed: detect again when Klippy is back.
-        if (id == ID_QUERY) sys_ = SYS_UNKNOWN;
+        if (id == ID_QUERY || id == ID_SUB) { sys_ = SYS_UNKNOWN; subscribed_ = false; }
         return;
     }
     if (id == ID_IDENTIFY) {
@@ -182,6 +237,7 @@ void KlipperBackend::onMsg(uint8_t* payload, size_t len) {
         return;
     }
     if (id == ID_LIST) {
+        subscribed_ = false;                // a new detection subscribes anew
         detect(d["result"]["objects"]);
         lastReq_ = 0;                       // read the slots straight away
         return;
@@ -215,6 +271,7 @@ void KlipperBackend::onEvent(WStype_t type, uint8_t* payload, size_t len) {
         case WStype_DISCONNECTED:
             if (connected_) Serial.println("[klipper] websocket closed");
             connected_ = false;
+            subscribed_ = false;
             sys_ = SYS_UNKNOWN;
             status_ = "Klipper: disconnected";
             break;
@@ -245,6 +302,7 @@ void KlipperBackend::begin(const PrinterCfg& cfg) {
     nSlots_ = 0;
     sys_ = SYS_UNKNOWN;
     connected_ = false;
+    subscribed_ = false;
     apiKey_ = cfg.cc;
     status_ = "Klipper: connecting...";
     // No Origin header and no subprotocol: Moonraker refuses the library's
@@ -292,6 +350,16 @@ void KlipperBackend::refresh() {
         }
     } else {
         o["toolhead"].to<JsonArray>().add("extruder");
+        if (sys_ == SYS_MACRO) o[macroObj_].to<JsonArray>().add("spools");
+    }
+    // The macro's spools change from elsewhere (Tiger Studio, the console):
+    // subscribing once makes Moonraker push each change, so the box shows it
+    // at once instead of at the next poll. The answer is a full status, read
+    // like a query's; the 5 s poll stays as the fallback.
+    if (sys_ == SYS_MACRO && !subscribed_) {
+        subscribed_ = true;
+        rpc("printer.objects.subscribe", p, ID_SUB);
+        return;
     }
     rpc("printer.objects.query", p, ID_QUERY);
 }
@@ -299,9 +367,9 @@ void KlipperBackend::refresh() {
 bool KlipperBackend::assign(int idx, const TagInfo& t) {
     if (idx < 0 || idx >= nSlots_ || !connected_) return false;
     if (sys_ == SYS_EXTRUDERS || sys_ == SYS_UNKNOWN) {
-        // Klipper keeps no filament identity on a plain extruder: there is no
-        // command that would store this spool anywhere on the printer.
-        status_ = "Klipper: no AFC or Happy Hare - nothing to write to";
+        // Klipper keeps no filament identity on a plain extruder: without the
+        // TIGERTAG_SPOOL macro there is nowhere to store this spool.
+        status_ = "Klipper: install klipper/tigertag.cfg to write here";
         return false;
     }
     char col[7];
@@ -309,7 +377,41 @@ bool KlipperBackend::assign(int idx, const TagInfo& t) {
     const String mat = gv(t.material);
 
     String script;
-    if (sys_ == SYS_MMU) {
+    if (sys_ == SYS_MACRO) {
+        script = String(MACRO) + " TOOL=" + idx;
+        const String mq = gvq(t.material);
+        if (mq.length()) script += " MATERIAL=" + mq;
+        const String brand = gvq(t.brand);
+        if (brand.length()) script += " BRAND=" + brand;
+        script += String(" COLOR=") + col;
+        // A bicolour or tricolour spool: its other colours. The aspect says how
+        // many there are, but a maker may write "Silk" alone on a dual-colour
+        // spool and still fill the second colour, so a non-black one counts too.
+        if (t.colorCount >= 2 || t.hasColor2) {
+            char c2[7]; snprintf(c2, sizeof(c2), "%02X%02X%02X", t.c2r, t.c2g, t.c2b);
+            script += String(" COLOR2=") + c2;
+        }
+        if (t.colorCount >= 3 || t.hasColor3) {
+            char c3[7]; snprintf(c3, sizeof(c3), "%02X%02X%02X", t.c3r, t.c3g, t.c3b);
+            script += String(" COLOR3=") + c3;
+        }
+        // The colour's own name ("Satin Black", "Gold+Red"): the one written
+        // on the chip, else the one TigerTag's product answer gave for this
+        // spool. Without either the macro works one out from the RGB value.
+        String cname = gvq(t.messageUtf8);
+        if (!cname.length()) {
+            filament::ProductData pd;
+            if (product_api::cached(t.idProduct, pd) && pd.colorName[0]) cname = gvq(String(pd.colorName));
+        }
+        if (cname.length()) script += " COLOR_NAME=" + cname;
+        if (t.nozMin) script += String(" NOZZLE_MIN=") + t.nozMin;
+        if (t.nozMax) script += String(" NOZZLE_MAX=") + t.nozMax;
+        if (t.bedMin) script += String(" BED_MIN=") + t.bedMin;
+        if (t.bedMax) script += String(" BED_MAX=") + t.bedMax;
+        // Always sent, even empty: UID= is what tells the macro this is a new
+        // spool, replacing the tool's previous one rather than adding to it.
+        script += " UID=" + gvq(t.uid);
+    } else if (sys_ == SYS_MMU) {
         script = String("MMU_GATE_MAP GATE=") + idx;
         if (mat.length()) script += " MATERIAL=" + mat;
         script += String(" COLOR=") + col;

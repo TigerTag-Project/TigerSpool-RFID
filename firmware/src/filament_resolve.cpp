@@ -68,7 +68,7 @@ bool parseProduct(const char* json, size_t len, uint32_t expectedId, ProductData
     out = ProductData{};
     if (!json || !len) return false;
 
-    // Only the seven fields used. The full answer carries descriptions, image
+    // Only the eight fields used. The full answer carries descriptions, image
     // lists and links that have no business in RAM on this device.
     JsonDocument filter;
     filter["id"] = true;
@@ -78,6 +78,7 @@ bool parseProduct(const char* json, size_t len, uint32_t expectedId, ProductData
     filter["metadata"]["bambuID"] = true;
     filter["metadata"]["crealityLabel"] = true;
     filter["metadata"]["crealityPressureAdvance"] = true;
+    filter["name"] = true;
 
     JsonDocument doc;
     if (deserializeJson(doc, json, len, DeserializationOption::Filter(filter))) return false;
@@ -103,6 +104,7 @@ bool parseProduct(const char* json, size_t len, uint32_t expectedId, ProductData
     copyGiven(out.bambuId, sizeof(out.bambuId), doc["metadata"]["bambuID"]);
     copyGiven(out.crealityLabel, sizeof(out.crealityLabel), doc["metadata"]["crealityLabel"]);
     out.pressure = positiveNumber(doc["metadata"]["crealityPressureAdvance"]);
+    copyGiven(out.colorName, sizeof(out.colorName), doc["name"]);
     return true;
 }
 

@@ -286,8 +286,10 @@ bool reader::read(TagInfo& out, bool background) {
     for (int i = 48; i < 76 && payload[i]; i++) {
         const uint8_t c = payload[i];
         out.message += (char)((c >= 0x20 && c < 0x7F) ? c : '.');
+        if (c >= 0x20 && c != 0x7F) out.messageUtf8 += (char)c;
     }
     out.message.trim();
+    out.messageUtf8.trim();
 
 #if TIGERSPOOL_BENCH
     const uint32_t tbLookup = millis();

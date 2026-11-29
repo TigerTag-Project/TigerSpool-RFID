@@ -65,8 +65,8 @@ message, and reset it to this header.
   Hare, AFC with doubled lane objects, optional API key, notify pushes) to run
   the backend against without a printer. Checked with a local client: the key
   is enforced, writes land in the state, an unknown lane is refused.
-- Roadmap: Spoolman, for a plain Klipper and for OctoPrint, blocked on how a
-  TigerTag chip maps to a Spoolman spool.
+- Roadmap: a filament slot for a plain Klipper and for OctoPrint, blocked on
+  where a scanned TigerTag chip would be stored.
 
 ### Changed
 

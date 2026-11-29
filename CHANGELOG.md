@@ -7,6 +7,9 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- Klipper without AFC or Happy Hare: each extruder can be written through the `TIGERTAG_SPOOL` macro (`klipper/tigertag.cfg`), which also keeps it across a Klipper restart. The box subscribes to the macro, so a spool changed from Tiger Studio or the console shows on it at once. `TIGERTAG_SHOW` writes each extruder's spool (material, brand, and the colour's name as TigerTag gives it - written on the chip, else the product's `name` from the API - sent as `COLOR_NAME`; without one, an English name worked out from each colour, "Gold + Red" for a bicolour) to the console and to the dashboard's status message, after every scan and edit. A bicolour or tricolour spool also sends `COLOR2` and `COLOR3`.
+
 ## [1.74.0] - 2026-11-04
 
 ### Added

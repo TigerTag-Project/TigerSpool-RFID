@@ -38,6 +38,7 @@ struct ProductData {
     char     bambuId[16] = {0};          // metadata.bambuID
     char     crealityLabel[48] = {0};    // metadata.crealityLabel
     double   pressure = 0;               // metadata.crealityPressureAdvance
+    char     colorName[32] = {0};        // name: the colour as TigerTag names it ("Gold+Red")
 };
 
 // Reads one product/get answer. False means the answer does not count at all:

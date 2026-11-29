@@ -17,11 +17,18 @@
 //                                    written with MMU_GATE_MAP GATE=g MATERIAL= COLOR=
 //   AFC         (`AFC_lane <name>`)  one slot per lane, labelled 1..n,
 //                                    written with SET_MATERIAL / SET_COLOR LANE=<name>
-//   neither                          one slot per extruder (E1, or T0..Tn),
-//                                    shown and never written: there is nothing
-//                                    on the printer to write the filament into.
+//   neither, with TIGERTAG_SPOOL     one slot per extruder (E1, or T0..Tn),
+//   (`gcode_macro TIGERTAG_SPOOL`)   written with TIGERTAG_SPOOL TOOL=n MATERIAL=
+//                                    COLOR= ..., read back from the macro's
+//                                    `spools` variable. The macro ships in
+//                                    klipper/tigertag.cfg and is the one thing
+//                                    to install.
+//   neither, no macro                one slot per extruder, shown and never
+//                                    written: there is nothing on the printer
+//                                    to write the filament into.
 //
-// Commands are the systems' own: nothing has to be installed on the printer.
+// AFC and Happy Hare commands are the systems' own: nothing has to be
+// installed on the printer for them.
 // An optional Moonraker API key comes from the account's `apiKey` (carried in
 // PrinterCfg::cc) and is presented with server.connection.identify.
 class KlipperBackend : public PrinterBackend {
@@ -44,7 +51,7 @@ public:
     // leaves room without letting a broken report grow the grid without end.
     static const int KMAX = 20;
 private:
-    enum System : uint8_t { SYS_UNKNOWN, SYS_MMU, SYS_AFC, SYS_EXTRUDERS };
+    enum System : uint8_t { SYS_UNKNOWN, SYS_MMU, SYS_AFC, SYS_EXTRUDERS, SYS_MACRO };
 
     void detect(JsonArrayConst objects);
     void applyStatus(JsonObjectConst st);
@@ -55,6 +62,7 @@ private:
     WebSocketsClient ws_;            // one socket per printer
     String    apiKey_;
     bool      connected_ = false;
+    bool      subscribed_ = false;   // macro spools pushed by Moonraker on change
     System    sys_ = SYS_UNKNOWN;
     String    status_ = "Klipper: connecting...";
 
@@ -64,4 +72,5 @@ private:
     String    lane_[KMAX];           // AFC lane name, or the extruder object
     String    laneObj_[KMAX];        // AFC: the object the lane is read from
     uint32_t  lastReq_ = 0;
+    String    macroObj_;             // "gcode_macro TIGERTAG_SPOOL", as listed
 };

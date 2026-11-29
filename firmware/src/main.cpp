@@ -3102,8 +3102,11 @@ void loop() {
                     // answer - a Creality, or a Bambu it can write to: ask
                     // TigerTag about the product now, while the review is on
                     // screen, so the answer is usually in before Send.
+                    // A Klipper printer with the TIGERTAG_SPOOL macro takes the
+                    // colour's name from it ("Gold+Red") when the chip has none.
                     const PrinterCfg& to = printers[selectedPrinter];
-                    if (to.type == PT_CREALITY || (to.type == PT_BAMBU && !to.cloud))
+                    if (to.type == PT_CREALITY || (to.type == PT_BAMBU && !to.cloud) ||
+                        (to.type == PT_KLIPPER && !tag.messageUtf8.length()))
                         product_api::request(tag);
                     // Straight into the send. The slot was chosen and the spool
                     // was presented; asking a third time to approve what the
