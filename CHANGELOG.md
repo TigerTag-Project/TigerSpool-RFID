@@ -7,6 +7,9 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+- A Klipper printer new to the device after an account sync arrives switched on rather than off.
+
 ## [1.74.0] - 2026-11-04
 
 ### Added
