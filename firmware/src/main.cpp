@@ -43,6 +43,7 @@
 #include <driver/gpio.h>
 #include "printer_budget.h"
 #include "product_api.h"
+#include "analytics.h"
 #include <esp_task_wdt.h>
 #include "imu.h"
 #include "tigertag_cloud.h"
@@ -1889,6 +1890,8 @@ void setup() {
     // logo one way and everything after it the other, for one second.
     lvgl_port::setRotation(screenRotation);
     ttcloud::begin();
+    // This boot's analytics Session and its app_open, sent once Wi-Fi is up.
+    analytics::begin();
 
     tt_db::begin();
     battery::begin();
@@ -1964,6 +1967,10 @@ void loop() {
         }
         roamCheck();
     }
+
+    // A scan event waiting for the network or a signature verdict goes out
+    // from here, on a task of its own: the screen never waits for it.
+    analytics::loop();
 
     // The backlight is the only thing that sleeps. Everything below this line
     // keeps running whether the screen is lit or not.
@@ -2471,19 +2478,31 @@ void loop() {
         static uint8_t seenUid[7] = {0};
         static uint8_t seenLen = 0;
         static uint32_t lastPoll = 0;
+        // Polls in a row without a tag. The same spool is not read again when
+        // it comes back, but a spool taken away and put back is a new scan for
+        // the analytics - and one missed poll is not "taken away": detection
+        // drops one now and then with the spool lying still.
+        static uint8_t seenAbsent = 0;
 
         if (nfcReady && millis() - lastPoll > 300) {
             lastPoll = millis();
             uint8_t uid[7] = {0}; uint8_t ul = 0;
-            if (reader::present(uid, &ul)
-                && (!seen.ok || ul != seenLen || memcmp(uid, seenUid, ul) != 0)) {
-                TagInfo t;
-                if (reader::read(t, true)) {
-                    seen = t;
-                    memcpy(seenUid, uid, ul > 7 ? 7 : ul);
-                    seenLen = ul;
-                    Serial.printf("[reader] tag %s read\n", t.uid.c_str());
+            if (reader::present(uid, &ul)) {
+                if (!seen.ok || ul != seenLen || memcmp(uid, seenUid, ul) != 0) {
+                    TagInfo t;
+                    if (reader::read(t, true)) {
+                        seen = t;
+                        memcpy(seenUid, uid, ul > 7 ? 7 : ul);
+                        seenLen = ul;
+                        Serial.printf("[reader] tag %s read\n", t.uid.c_str());
+                        analytics::chipRead(t);
+                    }
+                } else if (seenAbsent >= 5) {
+                    analytics::chipRead(seen);
                 }
+                seenAbsent = 0;
+            } else if (seenAbsent < 255) {
+                seenAbsent++;
             }
         }
         if (seen.ok) seen.signature = reader::signatureOf(seen);
@@ -3098,6 +3117,7 @@ void loop() {
                 // Signature checked in the background: the send does not wait
                 // for it, and the result screen shows it when it is in.
                 if (reader::read(tag, true) && tag.ok) {
+                    analytics::chipRead(tag);
                     // A TigerTag+ going to a printer that uses the product
                     // answer - a Creality, or a Bambu it can write to: ask
                     // TigerTag about the product now, while the review is on

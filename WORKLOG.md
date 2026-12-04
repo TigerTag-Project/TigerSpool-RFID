@@ -20,6 +20,19 @@ message, and reset it to this header.
 
 ### Added
 
+- A scan event for TigerTag's analytics each time a spool is read, so a brand's
+  figures in the Manager count the spools a TigerSpool sees (`analytics.cpp`,
+  `scan_event.h`; contract v2 of TigerTag-Manager `docs/analytics.md`). An
+  `app_open` at boot starts a random `Session`; a TigerTag or TigerTag+ read on
+  a send or in reader mode is `online` when `product/get` answers with its
+  catalogue product, `read` otherwise, with `App: spool`, `Device: TigerSpool`,
+  `Reader: spool`, `Platform: esp32`, the firmware version, `UidHex`, the
+  format read (`TigerTag+ Certified` when the signature verifies), the product,
+  brand, material and colours, and `UserId` only when an account is linked. No
+  `Country`: the device has no country setting, so Xano locates by IP. One per
+  chip over 60 s; in reader mode a spool counts again once taken away and put
+  back. Sent on a core-0 task, dropped when offline or short of heap, never
+  retried. Payload checked on a computer; not yet observed on hardware.
 - Share tags on the installer page: title, description and tigersystem.io's TigerSpool card as the picture (`https://tigersystem.io/en/tigerspool/opengraph-image`), so a shared link shows a card (`installer/index.html`).
 
 ## 2026-11-04 - The sign-in and account pages in eleven languages (released in 1.74.0)
