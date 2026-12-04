@@ -283,6 +283,7 @@ void ttcloud::begin() {
 
 bool   ttcloud::haveSession() { return g_refresh.length() > 0; }
 String ttcloud::email()       { return g_email; }
+String ttcloud::uid()         { return haveSession() ? g_uid : String(); }
 String ttcloud::displayName() { return g_name.length() ? g_name : g_email; }
 String ttcloud::photoUrl()    { return g_photo; }
 String ttcloud::lastResult()  { return g_lastResult; }

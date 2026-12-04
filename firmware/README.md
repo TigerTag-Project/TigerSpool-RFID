@@ -25,6 +25,8 @@ firmware/
     ├── bambu_cloud.cpp     the TLS session every cloud Bambu on an account shares
     ├── filament_resolve.cpp what a slot is sent, field by field - pure, host-testable
     ├── product_api.cpp     the TigerTag+ product lookup, on its own task
+    ├── analytics.cpp       one scan event per spool read, on its own task
+    ├── scan_event.h        that event's JSON (contract v2) - pure, host-testable
     ├── reader.cpp          PN532 use, TigerTag decoding
     ├── battery.cpp         the cell on the boards that have one - GPIO5
     ├── tigertag_cloud.cpp  account sign-in, pairing, printer import

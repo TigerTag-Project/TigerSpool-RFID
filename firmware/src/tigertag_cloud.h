@@ -16,6 +16,9 @@ namespace ttcloud {
     void   begin();                       // load the stored session from NVS
     bool   haveSession();
     String email();
+    // The linked account's Firebase uid, empty when none is linked. For the
+    // analytics events' UserId, which TigerSystem sees and a brand never does.
+    String uid();
 
     // What to put on a settings row: the account's display name when it has
     // one, the address otherwise. A name is what the user calls the account;
