@@ -86,6 +86,10 @@ String FlashForgeC5Backend::post(const String& path, const String& body, int& ht
     String url = "http://" + host_ + ":8898" + path;
     if (!http.begin(client, url)) { httpCode = -2; return ""; }
     http.setTimeout(4000);
+    // This runs in the main loop, and the client's default is five seconds for
+    // a host that is not there. A printer on this network answers in
+    // milliseconds.
+    http.setConnectTimeout(1500);
     http.addHeader("Content-Type", "application/json");
     httpCode = http.POST((uint8_t*)body.c_str(), body.length());
     String resp = (httpCode > 0) ? http.getString() : String();
@@ -107,6 +111,7 @@ void FlashForgeC5Backend::begin(const PrinterCfg& cfg) {
     if (sn_.length() && !sn_.startsWith("SN")) sn_ = "SN" + sn_;
     for (int i = 0; i < 4; i++) slots_[i] = SlotState{};
     auth_ = false;
+    misses_ = 0;
     status_ = "FF: checking...";
 
     tryAuth();
@@ -154,6 +159,17 @@ const SlotState& FlashForgeC5Backend::slot(int i) { return slots_[i & 3]; }
 void FlashForgeC5Backend::refresh() {
     int code;
     String resp = post("/detail", authBody(), code);
+    // There is no socket whose closing says the printer left, so silence has
+    // to: without this a printer switched off stayed "connected" for ever, and
+    // was dialled from the main loop every six seconds. Two in a row, because
+    // one lost request is not a printer gone. An HTTP error is an answer.
+    if (code > 0) misses_ = 0;
+    else if (++misses_ >= 2) {
+        misses_ = 0;
+        auth_ = false;
+        lastAuth_ = millis();
+        Serial.printf("[flashforge] %s stopped answering (%d)\n", host_.c_str(), code);
+    }
     if (code != 200) { status_ = String("FF: /detail http ") + code; return; }
     JsonDocument d;
     if (deserializeJson(d, resp)) { status_ = "FF: /detail json?"; return; }

@@ -34,6 +34,7 @@ private:
 
     String    host_, sn_, cc_;
     bool      auth_ = false;
+    uint8_t   misses_ = 0;      // /detail calls in a row with no answer at all
     String    status_ = "FF: connecting...";
     SlotState slots_[4];
     uint32_t  lastReq_ = 0;
