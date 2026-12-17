@@ -227,14 +227,15 @@ static int firstLookWanted() {
             && (printers[i].visible || i == selectedPrinter)) return i;
     return -1;
 }
-namespace disc { void sweep(); }   // defined below; the task drives it
+namespace disc { void sweep(); bool sweeping(); void finish(); }   // defined below
 
 static void probeTaskFn(void*) {
     for (;;) {
         // Slow right down when nothing answers at all - wrong network,
         // everything switched off. Otherwise the log fills with connect()
         // errors and hides anything useful.
-        const uint32_t gap = (onlineCount() > 0) ? 1200 : 6000;
+        // Not during a sweep, which only advances between two gaps.
+        const uint32_t gap = (onlineCount() > 0 || disc::sweeping()) ? 1200 : 6000;
 
         if (WiFi.status() == WL_CONNECTED) {
             const int first = firstLookWanted();
@@ -294,6 +295,14 @@ namespace disc {
     Found  found[10];
     int    nFound = 0;
 
+    // "deviceSn": "..." - an i8 writes the space after the colon.
+    String serialIn(const String& buf) {
+        int a = buf.indexOf("\"deviceSn\"");
+        if (a < 0 || (a = buf.indexOf(':', a)) < 0 || (a = buf.indexOf('"', a)) < 0) return "";
+        const int b = buf.indexOf('"', a + 1);
+        return b > a ? buf.substring(a + 1, b) : String();
+    }
+
     // Minimal WS handshake, then ask for printerInfo. Returns the deviceSn if
     // this really is a K2.
     bool probe(IPAddress ip, String& sn) {
@@ -302,7 +311,9 @@ namespace disc {
         c.print(F("GET / HTTP/1.1\r\nHost: k\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                   "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"));
         String buf; uint32_t t0 = millis();
-        while (millis() - t0 < 250 && buf.indexOf("\r\n\r\n") < 0) {
+        // A second, not a quarter: an i8 on Wi-Fi took 460 ms to answer, and only
+        // a host with this port open gets this far.
+        while (millis() - t0 < 1000 && buf.indexOf("\r\n\r\n") < 0) {
             while (c.available()) buf += (char)c.read();
             delay(5);
         }
@@ -312,17 +323,19 @@ namespace disc {
         uint8_t rl = strlen(req), hdr[6] = { 0x81, (uint8_t)(0x80 | rl), 0x00, 0x00, 0x00, 0x00 };
         c.write(hdr, 6);
         for (uint8_t i = 0; i < rl; i++) { uint8_t x = req[i]; c.write(&x, 1); }
-        // read ~500 ms of answer and look for deviceSn / hostname inside the frames
-        buf = ""; t0 = millis();
-        while (millis() - t0 < 500 && buf.length() < 1800) {
+        // Read ~500 ms of answer and look for deviceSn / hostname inside the
+        // frames. What came in with the handshake is kept: the printer sends its
+        // whole state - 3 KB, the serial in it - the moment it accepts, and only
+        // changes after that.
+        buf = buf.substring(buf.indexOf("\r\n\r\n") + 4); t0 = millis();
+        while (millis() - t0 < 500 && buf.length() < 4096 && serialIn(buf).isEmpty()) {
             while (c.available()) buf += (char)c.read();
             delay(5);
         }
         c.stop();
         bool isK2 = buf.indexOf("hostname") >= 0 || buf.indexOf("deviceSn") >= 0
                  || buf.indexOf("modelVersion") >= 0;
-        int a = buf.indexOf("\"deviceSn\":\"");
-        if (a >= 0) { a += 12; int b = buf.indexOf('"', a); if (b > a) sn = buf.substring(a, b); }
+        sn = serialIn(buf);
         return isK2;
     }
 
@@ -343,7 +356,7 @@ namespace disc {
                     printers[i].host = s; char k[6]; snprintf(k, sizeof(k), "p%dh", i);
                     nvs.putString(k, s); changed = true;
                 }
-                used[j] = true; pLastSeen[i] = 0;
+                used[j] = true; pLastSeen[i] = 0; pProbed[i] = 0;   // look again, first
             }
         }
         // 2) match 1:1 (exactly one unmatched offline K2 <-> exactly one found free)
@@ -358,7 +371,7 @@ namespace disc {
                 Serial.printf("[discovery] %s: IP %s -> %s (1:1)\n", printers[io].name.c_str(),
                               printers[io].host.c_str(), s.c_str());
                 printers[io].host = s; char k[6]; snprintf(k, sizeof(k), "p%dh", io);
-                nvs.putString(k, s); changed = true; pLastSeen[io] = 0;
+                nvs.putString(k, s); changed = true; pLastSeen[io] = 0; pProbed[io] = 0;
             }
         }
         nvs.end();
@@ -404,7 +417,17 @@ namespace disc {
         }
     }
 
-    void finish() { if (st == RECONCILE) { reconcile(); st = IDLE; } }
+    bool sweeping() { return st == SWEEP; }
+
+    // Called on every screen: tied to the printer list, a finished sweep waited
+    // there for somebody to open it, no other could start, and a printer that
+    // moved meanwhile was never found. Not while a sync is writing printers, or
+    // has and is not loaded yet - the positions in NVS are then not the ones in
+    // printers[], and an address would be saved under another printer.
+    void finish() {
+        if (st != RECONCILE || ttcloud::asyncBusy() || ttcloud::changePending()) return;
+        reconcile(); st = IDLE;
+    }
 }
 
 // ---- printer list helpers ------------------------------------------------
@@ -1352,6 +1375,7 @@ static void linkTick() {
     // From here and not from the printer list: links are dialled on every
     // screen, and tickLink() asks the probe before each one.
     startProbeTask();
+    disc::finish();              // the sweep itself runs on the probe task
 
     // Release the dialling slot when its attempt is over - connected, gone, or
     // out of time. The timeout is the backstop: a backend that never resolves
@@ -2592,7 +2616,6 @@ void loop() {
                 for (int i = 0; i < MAX_PRINTERS; i++) pLastSeen[i] = 0;
             }
         }
-        disc::finish();              // the sweep itself runs on the probe task
 
         {
             // A dot is green if the probe saw the printer OR a link to it is

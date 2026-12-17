@@ -28,6 +28,7 @@ message, and reset it to this header.
 - An account answer cut short no longer removes that brand's printers from the device: a body that does not parse keeps the stored ones, as a failed request already did (`firmware/src/tigertag_cloud.cpp`).
 - A FlashForge switched off is shown as disconnected after two unanswered requests instead of staying green, and a request to one that is not there holds the main loop for 1.5 s at most, not 5 (`firmware/src/backend_ff.cpp`).
 - The screen no longer freezes for 2.5 s at a time when a printer does not answer, as after moving to another network: the reachability probe runs from the moment there is Wi-Fi, not from the first visit to the printer list, and a printer is never dialled before it has been looked at (`firmware/src/main.cpp`).
+- A Creality that changed address is found from any screen, and in about half the time: the result of a search of the network was only applied on the printer list, and no new search started until it was. Its serial is now read from the state the printer sends on connecting, which was thrown away, so an account with several Creality printers finds the right one (`firmware/src/main.cpp`).
 
 ## 2026-11-04 - The sign-in and account pages in eleven languages (released in 1.74.0)
 
