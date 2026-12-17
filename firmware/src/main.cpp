@@ -793,6 +793,8 @@ struct Link {
     // or another machine altogether at this position - and a link does not
     // re-read them until it dials again, which an open link never does.
     uint32_t        cfg     = 0;
+    // The probe could not see the printer when this link gave up.
+    bool            gone    = false;
 };
 
 // Everything a backend is begun with, folded into one number.
@@ -1113,9 +1115,14 @@ static void tickLink(Link& l) {
     // A minute is long enough not to hammer a machine that is genuinely off,
     // and short enough that a printer switched on comes up while its owner is
     // still in the room.
+    //
+    // Unless it was not there and the probe sees it now: its dot is green from
+    // that moment, and opening it showed "connection failed" until the minute
+    // was up. A printer that was there and refused still waits it out.
     if (l.state == LINK_GAVE_UP) {
-        if (millis() - l.startAt < LINK_GIVEUP_RETRY_MS) return;
-        l.tries = 0; l.state = LINK_IDLE;
+        const bool back = l.gone && isOnline(l.printer);
+        if (!back && millis() - l.startAt < LINK_GIVEUP_RETRY_MS) return;
+        l.tries = 0; l.state = LINK_IDLE; l.gone = false;
         Serial.printf("[link] trying %s again\n", p.name.c_str());
     }
     if (l.state == LINK_UP) { l.state = LINK_IDLE; l.tries = 0; }
@@ -1123,6 +1130,7 @@ static void tickLink(Link& l) {
 
     if (l.tries >= l.budget) {
         l.state = LINK_GAVE_UP;
+        l.gone = !p.cloud && !isOnline(l.printer);
         if (l.be) l.be->stop();
         Serial.printf("[link] gave up on %s after %u tries\n", p.name.c_str(), l.budget);
         return;
