@@ -218,6 +218,15 @@ static TaskHandle_t pProbeTask = nullptr;
 // absence of a timestamp means nothing, and treating it as "offline" would stop
 // the very first connection of every boot.
 static volatile uint32_t pProbed[MAX_PRINTERS] = {0};
+// A printer tickLink() is holding back until it has been looked at, or -1.
+// These go first: in turn, the eighth printer of an account where nothing
+// answers was looked at more than a minute after boot.
+static int firstLookWanted() {
+    for (int i = 0; i < MAX_PRINTERS; i++)
+        if (printers[i].type != PT_NONE && !printers[i].cloud && !pProbed[i]
+            && (printers[i].visible || i == selectedPrinter)) return i;
+    return -1;
+}
 namespace disc { void sweep(); }   // defined below; the task drives it
 
 static void probeTaskFn(void*) {
@@ -228,6 +237,13 @@ static void probeTaskFn(void*) {
         const uint32_t gap = (onlineCount() > 0) ? 1200 : 6000;
 
         if (WiFi.status() == WL_CONNECTED) {
+            const int first = firstLookWanted();
+            if (first >= 0) {
+                if (probeOne(printers[first])) pLastSeen[first] = millis() ? millis() : 1;
+                pProbed[first]++;
+                vTaskDelay(pdMS_TO_TICKS(50));
+                continue;                // no sweep and no gap until all are seen
+            }
             for (int k = 0; k < MAX_PRINTERS; k++) {
                 int i = (pProbeIdx + k) % MAX_PRINTERS;
                 if (printers[i].type == PT_NONE) continue;
@@ -1094,9 +1110,12 @@ static void tickLink(Link& l) {
     // Measured: backend->loop() spends over a second inside a blocking TCP
     // connect for an unreachable host, in the main loop, on every screen. The
     // reachability probe runs on its own task and already knows; asking it is
-    // free. A printer never probed is still dialled - at boot the absence of a
-    // timestamp means "not looked at yet", not "not there". The attempt is
-    // still spent, so the user reaches the failure screen just as fast.
+    // free. A printer never probed waits for its first look, which comes within
+    // a second or so: at boot the absence of a timestamp means "not looked at
+    // yet", and dialling on that held the loop 2.5 s per attempt (measured).
+    // Once probed, the attempt is still spent, so the user reaches the failure
+    // screen just as fast.
+    if (!p.cloud && !pProbed[l.printer] && pProbeTask) return;
     if (!p.cloud && pProbed[l.printer] && !isOnline(l.printer)) {
         if (l.be) l.be->stop();
         l.tries++; l.startAt = millis(); l.state = LINK_TRYING;
@@ -1330,6 +1349,9 @@ static void memtestTick() {
 
 static void linkTick() {
     if (!WiFi.isConnected()) return;
+    // From here and not from the printer list: links are dialled on every
+    // screen, and tickLink() asks the probe before each one.
+    startProbeTask();
 
     // Release the dialling slot when its attempt is over - connected, gone, or
     // out of time. The timeout is the backstop: a backend that never resolves
@@ -2570,7 +2592,6 @@ void loop() {
                 for (int i = 0; i < MAX_PRINTERS; i++) pLastSeen[i] = 0;
             }
         }
-        startProbeTask();            // reachability, off the loop - see probeTaskFn
         disc::finish();              // the sweep itself runs on the probe task
 
         {
