@@ -569,6 +569,29 @@ bool ttcloud::syncNow(String& summary) {
     // delete an account's printers. A brand that did not answer contributes
     // what was stored for it last time, in its own place in the list.
     Preferences kp; kp.begin("tigerspool", true);
+    auto keepStored = [&](int bi) {
+        for (int i = 0; i < MAX_PRINTERS && n < MAX_PRINTERS; i++) {
+            char key[6];
+            snprintf(key, sizeof(key), "p%dt", i);
+            if (kp.getInt(key, 0) != (int)BRAND_TYPE[bi]) continue;
+            PrinterCfg& q = got[n];
+            q = PrinterCfg{};
+            q.type = BRAND_TYPE[bi];
+            snprintf(key, sizeof(key), "p%dn", i); q.name  = kp.getString(key, "");
+            snprintf(key, sizeof(key), "p%dh", i); q.host  = kp.getString(key, "");
+            snprintf(key, sizeof(key), "p%ds", i); q.sn    = kp.getString(key, "");
+            snprintf(key, sizeof(key), "p%dc", i); q.cc    = kp.getString(key, "");
+            snprintf(key, sizeof(key), "p%dd", i); q.devId = kp.getString(key, "");
+            snprintf(key, sizeof(key), "p%du", i); q.user  = kp.getString(key, "");
+            snprintf(key, sizeof(key), "p%dm", i); q.model = kp.getString(key, "");
+            snprintf(key, sizeof(key), "p%dk", i); q.cloud = kp.getBool(key, false);
+            Serial.printf("[account]   kept '%s' (no answer for %s)\n",
+                          q.name.c_str(), BRANDS[bi]);
+            gotUpd[n] = 0;
+            gotKept[n] = true;
+            n++; kept++;
+        }
+    };
 
     Serial.printf("[account] uid=%s  heap=%u\n", g_uid.c_str(), (unsigned)ESP.getFreeHeap());
     for (int bi = 0; bi < (int)(sizeof(BRANDS) / sizeof(BRANDS[0])); bi++) {
@@ -586,30 +609,9 @@ bool ttcloud::syncNow(String& summary) {
             Serial.printf("[account]   resp: %.300s\n", resp.c_str());
             // Not an empty brand - an unanswered question. Re-read what this
             // brand contributed to the stored list and carry it through.
-            for (int i = 0; i < MAX_PRINTERS && n < MAX_PRINTERS; i++) {
-                char key[6];
-                snprintf(key, sizeof(key), "p%dt", i);
-                if (kp.getInt(key, 0) != (int)BRAND_TYPE[bi]) continue;
-                PrinterCfg& q = got[n];
-                q = PrinterCfg{};
-                q.type = BRAND_TYPE[bi];
-                snprintf(key, sizeof(key), "p%dn", i); q.name  = kp.getString(key, "");
-                snprintf(key, sizeof(key), "p%dh", i); q.host  = kp.getString(key, "");
-                snprintf(key, sizeof(key), "p%ds", i); q.sn    = kp.getString(key, "");
-                snprintf(key, sizeof(key), "p%dc", i); q.cc    = kp.getString(key, "");
-                snprintf(key, sizeof(key), "p%dd", i); q.devId = kp.getString(key, "");
-                snprintf(key, sizeof(key), "p%du", i); q.user  = kp.getString(key, "");
-                snprintf(key, sizeof(key), "p%dm", i); q.model = kp.getString(key, "");
-                snprintf(key, sizeof(key), "p%dk", i); q.cloud = kp.getBool(key, false);
-                Serial.printf("[account]   kept '%s' (no answer for %s)\n",
-                              q.name.c_str(), brand);
-                gotUpd[n] = 0;
-                gotKept[n] = true;
-                n++; kept++;
-            }
+            keepStored(bi);
             continue;
         }
-        okBrands++;
 
         // Parse filter: only the fields that matter. A Firestore response is very
         // deep because of the mapValue wrappers; without a filter it hit "TooDeep")
@@ -632,7 +634,15 @@ bool ttcloud::syncNow(String& summary) {
         DeserializationError e = deserializeJson(d, resp,
                                     DeserializationOption::Filter(filter),
                                     DeserializationOption::NestingLimit(40));
-        if (e) { Serial.printf("[account]   json err: %s\n", e.c_str()); continue; }
+        // A 200 whose body does not parse - cut short when the connection
+        // dropped, or no memory for it - is no more an empty brand than a
+        // failed request is: getString() returns what arrived and no error.
+        if (e) {
+            Serial.printf("[account]   json err: %s\n", e.c_str());
+            keepStored(bi);
+            continue;
+        }
+        okBrands++;
         JsonArrayConst docs = d["documents"].as<JsonArrayConst>();
         Serial.printf("[account]   %d device doc(s)\n", (int)docs.size());
         for (JsonObjectConst doc : docs) {

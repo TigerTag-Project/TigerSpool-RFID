@@ -25,6 +25,7 @@ message, and reset it to this header.
 ### Fixed
 
 - A device that starts before its router - after a power cut - no longer stays on the setup screen: while the portal is open and no phone is on it, the saved network is tried again every minute, and the portal closes when it answers (`firmware/src/main.cpp`, `firmware/src/webcfg.cpp`, `docs/WIFI-PROVISIONING.md`).
+- An account answer cut short no longer removes that brand's printers from the device: a body that does not parse keeps the stored ones, as a failed request already did (`firmware/src/tigertag_cloud.cpp`).
 
 ## 2026-11-04 - The sign-in and account pages in eleven languages (released in 1.74.0)
 
