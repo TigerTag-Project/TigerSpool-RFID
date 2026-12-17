@@ -915,7 +915,7 @@ bool ttcloud::syncNow(String& summary) {
             if (nu.isEmpty())  nu  = was->u;
             if (nm2.isEmpty()) nm2 = was->m;
             // The host is the one field the device can also write: LAN
-            // discovery corrects a K2 that moved (main.cpp, reconcile()). That
+            // discovery corrects a printer that moved (main.cpp, reconcile()). That
             // correction stands while the account keeps saying the same thing;
             // the moment the account says something NEW, the account wins.
             // Taking the stored host unconditionally is how a printer that

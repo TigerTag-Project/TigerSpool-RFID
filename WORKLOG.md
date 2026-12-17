@@ -22,13 +22,17 @@ message, and reset it to this header.
 
 - Share tags on the installer page: title, description and tigersystem.io's TigerSpool card as the picture (`https://tigersystem.io/en/tigerspool/opengraph-image`), so a shared link shows a card (`installer/index.html`).
 
+### Changed
+
+- A Bambu Lab (LAN mode), FlashForge, Elegoo or Snapmaker printer that changed address is found on the network by its serial number and its address corrected, as a Creality already was. No access code is sent. An AD5X, which does not check its serial, a Klipper and an Anycubic keep the account's address (`firmware/src/main.cpp`).
+
 ### Fixed
 
 - A device that starts before its router - after a power cut - no longer stays on the setup screen: while the portal is open and no phone is on it, the saved network is tried again every minute, and the portal closes when it answers (`firmware/src/main.cpp`, `firmware/src/webcfg.cpp`, `docs/WIFI-PROVISIONING.md`).
 - An account answer cut short no longer removes that brand's printers from the device: a body that does not parse keeps the stored ones, as a failed request already did (`firmware/src/tigertag_cloud.cpp`).
 - A FlashForge switched off is shown as disconnected after two unanswered requests instead of staying green, and a request to one that is not there holds the main loop for 1.5 s at most, not 5 (`firmware/src/backend_ff.cpp`).
 - The screen no longer freezes for 2.5 s at a time when a printer does not answer, as after moving to another network: the reachability probe runs from the moment there is Wi-Fi, not from the first visit to the printer list, and a printer is never dialled before it has been looked at (`firmware/src/main.cpp`).
-- A Creality that changed address is found from any screen, and in about half the time: the result of a search of the network was only applied on the printer list, and no new search started until it was. Its serial is now read from the state the printer sends on connecting, which was thrown away, so an account with several Creality printers finds the right one (`firmware/src/main.cpp`).
+- A Creality that changed address is found from any screen, and more reliably - each address is given 600 ms to answer, five at a time, instead of 150 ms: the result of a search of the network was only applied on the printer list, and no new search started until it was. Its serial is now read from the state the printer sends on connecting, which was thrown away, so an account with several Creality printers finds the right one (`firmware/src/main.cpp`).
 - A printer that comes back is connected as soon as it is seen on the network, instead of showing a green dot and "connection failed" for up to a minute (`firmware/src/main.cpp`).
 
 ## 2026-11-04 - The sign-in and account pages in eleven languages (released in 1.74.0)
