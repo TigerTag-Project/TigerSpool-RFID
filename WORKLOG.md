@@ -22,6 +22,10 @@ message, and reset it to this header.
 
 - Share tags on the installer page: title, description and tigersystem.io's TigerSpool card as the picture (`https://tigersystem.io/en/tigerspool/opengraph-image`), so a shared link shows a card (`installer/index.html`).
 
+### Fixed
+
+- A device that starts before its router - after a power cut - no longer stays on the setup screen: while the portal is open and no phone is on it, the saved network is tried again every minute, and the portal closes when it answers (`firmware/src/main.cpp`, `firmware/src/webcfg.cpp`, `docs/WIFI-PROVISIONING.md`).
+
 ## 2026-11-04 - The sign-in and account pages in eleven languages (released in 1.74.0)
 
 ### Added

@@ -651,6 +651,14 @@ static bool s_apFromSettings = false;
 // setup in a language nobody at the device reads, with no way back to it.
 static bool s_apFromLang = false;
 static int  s_apShown = -1;               // -1 nothing, 0 join, 1 portal - see ST_AP
+// The portal opened because the saved network did not answer, and that network
+// may only be late: after a power cut this device is up long before the router
+// is. So ST_AP dials it again once a minute while no phone is on the portal.
+static bool     s_apRetrySaved = false;
+static bool     s_apTrying = false;       // one of those attempts is in the air
+static uint32_t s_apTryAt = 0;            // when it began, or a phone was last seen
+static const uint32_t AP_RETRY_MS     = 60000;
+static const uint32_t AP_RETRY_FOR_MS = 20000;
 
 static void startConfigAP() {
     // The QR goes up FIRST, and the radio work happens behind it.
@@ -664,6 +672,14 @@ static void startConfigAP() {
     lvgl_port::loop();
     apScreenDrawn = true;
     s_apShown = 0;
+
+    // Not after a refused password, which only the portal can fix, nor when the
+    // user opened the portal to change network. Read before beginAP(), whose
+    // own disconnect overwrites the reason.
+    s_apRetrySaved = !s_apFromSettings && !wifiSsid.isEmpty()
+                  && !wifiReasonIsAuthFailure(wifiLastDisconnectReason);
+    s_apTrying = false;
+    s_apTryAt = millis();
 
     webcfg::beginAP();
     state = ST_AP;
@@ -2230,6 +2246,12 @@ void loop() {
         // notice - without this the device sits on the setup screen forever
         // while it is already online, which is exactly what it did.
         if (WiFi.status() == WL_CONNECTED) {
+            if (s_apTrying) {             // the saved network came back by itself
+                s_apTrying = false;
+                WiFi.persistent(true);
+                WiFi.setAutoReconnect(true);
+                webcfg::closeAP();
+            }
             loadCfg();                    // the portal wrote new credentials
             onWifiUp();
             screen_setup::hide();
@@ -2284,6 +2306,29 @@ void loop() {
             break;
         }
         int want = webcfg::apClients() > 0 ? 1 : 0;
+        // The saved network, again - see s_apRetrySaved. Never with a phone on
+        // the portal: the access point follows the station's channel, and an
+        // attempt would drop the phone while its owner is typing.
+        if (s_apRetrySaved) {
+            const uint32_t since = millis() - s_apTryAt;
+            if (want) {
+                if (s_apTrying) { WiFi.disconnect(); s_apTrying = false; }
+                s_apTryAt = millis();
+            } else if (s_apTrying && since > AP_RETRY_FOR_MS) {
+                WiFi.disconnect();
+                s_apTrying = false;
+            } else if (!s_apTrying && since > AP_RETRY_MS) {
+                Serial.printf("[wifi] setup open - trying '%s' again\n", wifiSsid.c_str());
+                // Not staBegin(): it drops to station mode, and the access
+                // point with it.
+                WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+                WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+                WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
+                staNoSleep();
+                s_apTrying = true;
+                s_apTryAt = millis();
+            }
+        }
         if (s_apShown != want) {
             const bool back = s_apFromSettings || s_apFromLang;
             if (want) screen_setup::showPortalReady(webcfg::url().c_str(), back);

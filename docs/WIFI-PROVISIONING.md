@@ -23,7 +23,10 @@ every case that matters:
 - **First boot** — NVS has no credentials at all.
 - **The saved network is gone** — moved house, new router, changed password.
 - **Connection times out** — 30 seconds of trying, then the portal opens rather
-  than retrying forever against a network that will never answer.
+  than retrying forever against a network that will never answer. The saved
+  network is still tried once a minute while the portal is up and no phone is
+  on it, so a router slower to start than the device is joined when it appears,
+  and the portal closes by itself. Not after a refused password.
 - **The user asks for it** — a "Change Wi-Fi" action on the settings screen,
   because a user who is switching networks deliberately should not have to break
   the old one first.
