@@ -1859,6 +1859,11 @@ void webcfg::endAP() {
     Serial.println("[webcfg] setup access point closed without a new network");
 }
 
+// The station joined by itself while the portal was up. Taken down by loop(),
+// the same way as after a join from the page. Not endAP(): begin() has usually
+// cleared apMode by then, and endAP() would do nothing.
+void webcfg::closeAP() { apTeardownAt = millis(); }
+
 bool webcfg::apActive()   { return apMode; }
 const char* webcfg::apName() { buildNames(); return AP_SSID; }
 const char* webcfg::apPass() { buildNames(); return AP_PASS; }

@@ -227,7 +227,7 @@ using.
 code and address are taken from the account at every sync, so a printer that
 moves or gets a new code in Tiger Studio is followed. Two exceptions, both
 deliberate: a field the account leaves empty keeps the device's value rather
-than being blanked, and a K2 address found by LAN discovery stands while the
+than being blanked, and an address found by LAN discovery stands while the
 account keeps giving the address it gave before. What the account does not
 hold - which printers are switched on - belongs to the device.
 

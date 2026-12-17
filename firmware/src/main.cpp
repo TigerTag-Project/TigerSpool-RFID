@@ -16,6 +16,7 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include <WiFiUdp.h>
 #include <esp_wifi.h>   // esp_wifi_set_bandwidth(), esp_wifi_set_country() - see staBegin()
 #include <Preferences.h>
 #include <nvs.h>
@@ -44,6 +45,7 @@
 #include "printer_budget.h"
 #include "product_api.h"
 #include <esp_task_wdt.h>
+#include <lwip/sockets.h>
 #include "imu.h"
 #include "tigertag_cloud.h"
 #include "net/tls.h"
@@ -218,16 +220,33 @@ static TaskHandle_t pProbeTask = nullptr;
 // absence of a timestamp means nothing, and treating it as "offline" would stop
 // the very first connection of every boot.
 static volatile uint32_t pProbed[MAX_PRINTERS] = {0};
-namespace disc { void sweep(); }   // defined below; the task drives it
+// A printer tickLink() is holding back until it has been looked at, or -1.
+// These go first: in turn, the eighth printer of an account where nothing
+// answers was looked at more than a minute after boot.
+static int firstLookWanted() {
+    for (int i = 0; i < MAX_PRINTERS; i++)
+        if (printers[i].type != PT_NONE && !printers[i].cloud && !pProbed[i]
+            && (printers[i].visible || i == selectedPrinter)) return i;
+    return -1;
+}
+namespace disc { void sweep(); bool sweeping(); void wait(uint32_t ms); }   // defined below
 
 static void probeTaskFn(void*) {
     for (;;) {
         // Slow right down when nothing answers at all - wrong network,
         // everything switched off. Otherwise the log fills with connect()
         // errors and hides anything useful.
-        const uint32_t gap = (onlineCount() > 0) ? 1200 : 6000;
+        // Short during a sweep, which only advances between two gaps.
+        const uint32_t gap = disc::sweeping() ? 300 : onlineCount() > 0 ? 1200 : 6000;
 
         if (WiFi.status() == WL_CONNECTED) {
+            const int first = firstLookWanted();
+            if (first >= 0) {
+                if (probeOne(printers[first])) pLastSeen[first] = millis() ? millis() : 1;
+                pProbed[first]++;
+                vTaskDelay(pdMS_TO_TICKS(50));
+                continue;                // no sweep and no gap until all are seen
+            }
             for (int k = 0; k < MAX_PRINTERS; k++) {
                 int i = (pProbeIdx + k) % MAX_PRINTERS;
                 if (printers[i].type == PT_NONE) continue;
@@ -238,16 +257,17 @@ static void probeTaskFn(void*) {
             }
         }
         disc::sweep();   // the other blocking network job, off the loop for the
-                         // same reason: 254 connects at 150 ms apiece.
-        vTaskDelay(pdMS_TO_TICKS(gap));
+                         // same reason: it waits on 254 addresses.
+        disc::wait(gap);
     }
 }
 
 static void startProbeTask() {
     if (pProbeTask) return;
-    // 4 KB: a socket, a connect, nothing else. Core 0, because the Arduino
-    // loop and LVGL have core 1 and the whole point is to stay off it.
-    xTaskCreatePinnedToCore(probeTaskFn, "probe", 4096, nullptr, 1, &pProbeTask, 0);
+    // 5 KB: a socket, a connect and the short answers a search reads. Core 0,
+    // because the Arduino loop and LVGL have core 1 and the whole point is to
+    // stay off it.
+    xTaskCreatePinnedToCore(probeTaskFn, "probe", 5120, nullptr, 1, &pProbeTask, 0);
 }
 
 static int onlineCount() {
@@ -262,31 +282,86 @@ static bool printerVisible(int i) {
     return printers[i].type != PT_NONE && printers[i].visible;
 }
 
-// ---- Creality discovery on the LAN (auto-corrects wrong IPs) ------------
-// Creality printers do not announce themselves over mDNS, so the only way to
-// find one that moved is to sweep the subnet for port 9999 and complete a
-// WebSocket handshake. Done a few addresses per call so it never blocks:
-// a few addresses per call. Printers are matched by their serial number, and
-// where there is no serial, one-to-one - exactly one unreachable Creality
-// against exactly one newly found Creality is an unambiguous pairing.
+static bool printerUp(int i);               // fwd
+
+// ---- finding printers that moved (auto-corrects wrong IPs) ---------------
+// Every brand that can say who it is without a credential, and only by its
+// serial number:
+//
+//   Bambu Lab    announces itself by SSDP, unasked: we listen on UDP 2021
+//   Elegoo       answers a broadcast on UDP 52700 with its serial
+//   FlashForge   :8898, says whether a serial is its own (no access code sent)
+//   Snapmaker    :7125, its serial is in Moonraker's system_info
+//   Creality     :9999, its serial is in the state it sends on connecting
+//
+// Klipper has no serial at all, and an Anycubic's /info was never read by this
+// firmware: both keep the address the account gives.
+//
+// A Creality without a serial in the account is matched one-to-one - exactly
+// one unreachable Creality against exactly one newly found Creality is an
+// unambiguous pairing. No other brand is ever guessed at.
 namespace disc {
-    enum { IDLE, SWEEP, RECONCILE } st = IDLE;
+    // IDLE and RECONCILE belong to the loop, SWEEP to the probe task: each
+    // side hands the data over by moving the state on.
+    enum St { IDLE, SWEEP, RECONCILE };
+    volatile St st = IDLE;
     uint32_t lastRun = 0;
     int      cur = 1;
     IPAddress base;
-    struct Found { uint8_t oct; String sn; };
-    Found  found[10];
-    int    nFound = 0;
+    struct Found { IPAddress ip; String sn; PrinterType type; };
+    Found  found[16];
+    volatile int nFound = 0;         // raised once the entry is complete
+    int    nApplied = 0;             // how many of them bySerial() has seen
+    // What this search is for, copied by the loop: the probe task must not read
+    // printers[] while a sync reloads it.
+    struct Wanted { PrinterType type; String sn; bool hit; };
+    Wanted wanted[MAX_PRINTERS];
+    int    nWanted = 0;
+    WiFiUDP ssdp, elegoo;
+    bool   udpOpen = false;
+    // Bambus announce every few seconds and Wi-Fi loses some of it.
+    const uint32_t LISTEN_MS = 35000;
+
+    // The serial as the printer itself writes it. A FlashForge's starts with
+    // "SN", which the account may leave out - see idSerial(), tigertag_cloud.cpp.
+    String wireSn(PrinterType t, const String& sn) {
+        return (t == PT_FF_C5 && sn.length() && !sn.startsWith("SN")) ? "SN" + sn : sn;
+    }
+    bool wants(PrinterType t) {
+        for (int i = 0; i < nWanted; i++) if (wanted[i].type == t && !wanted[i].hit) return true;
+        return false;
+    }
+    void hit(PrinterType t, IPAddress ip, const String& sn) {
+        for (int i = 0; i < nWanted; i++)
+            if (wanted[i].type == t && sn.length() && wanted[i].sn == sn) {
+                if (wanted[i].hit) return;
+                wanted[i].hit = true;
+            }
+        if (nFound >= (int)(sizeof(found) / sizeof(found[0]))) return;
+        found[nFound] = { ip, sn, t };
+        nFound = nFound + 1;
+        Serial.printf("[discovery] %s @ %s sn=%s\n", typeTag(t), ip.toString().c_str(), sn.c_str());
+    }
+
+    // "deviceSn": "..." - an i8 writes the space after the colon.
+    String serialIn(const String& buf) {
+        int a = buf.indexOf("\"deviceSn\"");
+        if (a < 0 || (a = buf.indexOf(':', a)) < 0 || (a = buf.indexOf('"', a)) < 0) return "";
+        const int b = buf.indexOf('"', a + 1);
+        return b > a ? buf.substring(a + 1, b) : String();
+    }
 
     // Minimal WS handshake, then ask for printerInfo. Returns the deviceSn if
     // this really is a K2.
     bool probe(IPAddress ip, String& sn) {
         WiFiClient c;
-        if (!c.connect(ip, 9999, 150)) { c.stop(); return false; }
+        if (!c.connect(ip, 9999, 1500)) { c.stop(); return false; }
         c.print(F("GET / HTTP/1.1\r\nHost: k\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                   "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"));
         String buf; uint32_t t0 = millis();
-        while (millis() - t0 < 250 && buf.indexOf("\r\n\r\n") < 0) {
+        // A second, not a quarter: an i8 on Wi-Fi took 460 ms to answer, and only
+        // a host with this port open gets this far.
+        while (millis() - t0 < 1000 && buf.indexOf("\r\n\r\n") < 0) {
             while (c.available()) buf += (char)c.read();
             delay(5);
         }
@@ -296,99 +371,239 @@ namespace disc {
         uint8_t rl = strlen(req), hdr[6] = { 0x81, (uint8_t)(0x80 | rl), 0x00, 0x00, 0x00, 0x00 };
         c.write(hdr, 6);
         for (uint8_t i = 0; i < rl; i++) { uint8_t x = req[i]; c.write(&x, 1); }
-        // read ~500 ms of answer and look for deviceSn / hostname inside the frames
-        buf = ""; t0 = millis();
-        while (millis() - t0 < 500 && buf.length() < 1800) {
+        // Read ~500 ms of answer and look for deviceSn / hostname inside the
+        // frames. What came in with the handshake is kept: the printer sends its
+        // whole state - 3 KB, the serial in it - the moment it accepts, and only
+        // changes after that.
+        buf = buf.substring(buf.indexOf("\r\n\r\n") + 4); t0 = millis();
+        while (millis() - t0 < 500 && buf.length() < 4096 && serialIn(buf).isEmpty()) {
             while (c.available()) buf += (char)c.read();
             delay(5);
         }
         c.stop();
         bool isK2 = buf.indexOf("hostname") >= 0 || buf.indexOf("deviceSn") >= 0
                  || buf.indexOf("modelVersion") >= 0;
-        int a = buf.indexOf("\"deviceSn\":\"");
-        if (a >= 0) { a += 12; int b = buf.indexOf('"', a); if (b > a) sn = buf.substring(a, b); }
+        sn = serialIn(buf);
         return isK2;
     }
 
-    void reconcile() {
-        bool used[10] = { false };
-        bool changed = false;
-        nvs.begin("tigerspool", false);
-        // 1) match on the serial
-        for (int i = 0; i < MAX_PRINTERS; i++) {
-            if (printers[i].type != PT_CREALITY || printers[i].sn.isEmpty() || isOnline(i)) continue;
-            for (int j = 0; j < nFound; j++) {
-                if (used[j] || found[j].sn.isEmpty() || found[j].sn != printers[i].sn) continue;
-                IPAddress ip = base; ip[3] = found[j].oct;
-                String s = ip.toString();
-                if (s != printers[i].host) {
-                    Serial.printf("[discovery] %s: IP %s -> %s (serial)\n", printers[i].name.c_str(),
-                                  printers[i].host.c_str(), s.c_str());
-                    printers[i].host = s; char k[6]; snprintf(k, sizeof(k), "p%dh", i);
-                    nvs.putString(k, s); changed = true;
-                }
-                used[j] = true; pLastSeen[i] = 0;
+    // Which of these addresses have the port open, asked all at once.
+    //
+    // One at a time allowed each 150 ms, and an i8 on Wi-Fi often takes longer:
+    // it was found by one search and missed by the next. Five together can be
+    // given 600 ms and the whole network still takes less time.
+    const int BATCH = 5;
+    uint8_t openOf(const IPAddress* ip, int n, uint16_t port) {
+        int fd[BATCH]; uint8_t open = 0;
+        for (int i = 0; i < n; i++) {
+            fd[i] = lwip_socket(AF_INET, SOCK_STREAM, 0);
+            if (fd[i] < 0) continue;
+            lwip_fcntl(fd[i], F_SETFL, lwip_fcntl(fd[i], F_GETFL, 0) | O_NONBLOCK);
+            sockaddr_in a = {};
+            a.sin_family = AF_INET; a.sin_port = htons(port); a.sin_addr.s_addr = (uint32_t)ip[i];
+            lwip_connect(fd[i], (sockaddr*)&a, sizeof(a));
+        }
+        uint8_t settled = 0;
+        for (const uint32_t t0 = millis(); millis() - t0 < 600; ) {
+            fd_set w; FD_ZERO(&w); int top = -1;
+            for (int i = 0; i < n; i++)
+                if (fd[i] >= 0 && !(settled & (1 << i))) { FD_SET(fd[i], &w); if (fd[i] > top) top = fd[i]; }
+            if (top < 0) break;
+            timeval tv = { 0, 100000 };
+            if (lwip_select(top + 1, nullptr, &w, nullptr, &tv) <= 0) continue;
+            for (int i = 0; i < n; i++) {
+                if (fd[i] < 0 || (settled & (1 << i)) || !FD_ISSET(fd[i], &w)) continue;
+                int err = 0; socklen_t len = sizeof(err);
+                lwip_getsockopt(fd[i], SOL_SOCKET, SO_ERROR, &err, &len);
+                settled |= 1 << i;
+                if (!err) open |= 1 << i;
             }
         }
-        // 2) match 1:1 (exactly one unmatched offline K2 <-> exactly one found free)
+        for (int i = 0; i < n; i++) if (fd[i] >= 0) lwip_close(fd[i]);
+        return open;
+    }
+
+    // One short HTTP exchange. Empty when nobody is there.
+    String ask(IPAddress ip, uint16_t port, const String& request) {
+        WiFiClient c;
+        if (!c.connect(ip, port, 1500)) { c.stop(); return ""; }
+        c.print(request);
+        String buf; const uint32_t t0 = millis();
+        while (millis() - t0 < 2000 && buf.length() < 4096 && (c.connected() || c.available())) {
+            while (c.available() && buf.length() < 4096) buf += (char)c.read();
+            delay(5);
+        }
+        c.stop();
+        return buf;
+    }
+    String ffAsk(IPAddress ip, const String& sn) {
+        const String body = "{\"serialNumber\":\"" + sn + "\",\"checkCode\":\"\"}";
+        return ask(ip, 8898, "POST /detail HTTP/1.1\r\nHost: " + ip.toString() +
+                   "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
+                   body.length() + "\r\n\r\n" + body);
+    }
+    void knockFlashForge(IPAddress ip) {
+        // A serial that is nobody's first. An AD5X ignores the field and would
+        // say yes to any of them; only a printer that refuses this one is
+        // telling the truth about the next.
+        if (ffAsk(ip, "SN0").indexOf("SN is different") < 0) return;
+        for (int i = 0; i < nWanted; i++) {
+            if (wanted[i].type != PT_FF_C5 || wanted[i].hit) continue;
+            // Its own serial and no access code: "Access code is different".
+            if (ffAsk(ip, wanted[i].sn).indexOf("Access code") >= 0) { hit(PT_FF_C5, ip, wanted[i].sn); return; }
+        }
+    }
+    void matchIn(PrinterType t, IPAddress ip, const String& text) {
+        for (int i = 0; i < nWanted; i++)
+            if (wanted[i].type == t && !wanted[i].hit && text.indexOf(wanted[i].sn) >= 0) {
+                hit(t, ip, wanted[i].sn); return;
+            }
+    }
+
+    void drain() {
+        if (!udpOpen) return;
+        for (WiFiUDP* u : { &ssdp, &elegoo })
+            while (u->parsePacket() > 0) {
+                char b[600];
+                const int n = u->read(b, sizeof(b) - 1);
+                if (n <= 0) continue;
+                b[n] = 0;
+                matchIn(u == &ssdp ? PT_BAMBU : PT_ELEGOO, u->remoteIP(), b);
+            }
+    }
+    void wait(uint32_t ms) {
+        // The UDP queue is a few packets deep and a room full of Bambus fills
+        // it, so it is emptied during the gap and not after it.
+        for (const uint32_t t0 = millis(); millis() - t0 < ms; ) {
+            if (st == SWEEP) drain();
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+    }
+
+    bool move(int i, int j, const char* how) {
+        const String s = found[j].ip.toString();
+        if (s == printers[i].host) return false;
+        Serial.printf("[discovery] %s: IP %s -> %s (%s)\n", printers[i].name.c_str(),
+                      printers[i].host.c_str(), s.c_str(), how);
+        printers[i].host = s; char k[6]; snprintf(k, sizeof(k), "p%dh", i);
+        nvs.begin("tigerspool", false);
+        nvs.putString(k, s);
+        nvs.end();
+        pLastSeen[i] = 0; pProbed[i] = 0;                 // look again, first
+        return true;
+    }
+    bool isSerialOf(const PrinterCfg& p, const Found& f) {
+        return f.sn.length() && f.type == p.type && !p.cloud && f.sn == wireSn(p.type, p.sn);
+    }
+    // 1) match on the serial: certain, so it is applied as soon as the printer
+    // is found and not at the end of a search that can take three minutes.
+    void bySerial() {
+        for (; nApplied < nFound; nApplied++)
+            for (int i = 0; i < MAX_PRINTERS; i++)
+                if (isSerialOf(printers[i], found[nApplied]) && !printerUp(i)) { move(i, nApplied, "serial"); break; }
+    }
+    // 2) match 1:1 (exactly one offline K2 <-> exactly one found that is no
+    // other printer's, by its serial). Only once the whole network was seen.
+    void oneToOne() {
         int io = -1, jo = -1, no = 0, nj = 0;
         for (int i = 0; i < MAX_PRINTERS; i++)
             if (printers[i].type == PT_CREALITY && !isOnline(i)) { no++; io = i; }
-        for (int j = 0; j < nFound; j++) if (!used[j]) { nj++; jo = j; }
-        if (no == 1 && nj == 1) {
-            IPAddress ip = base; ip[3] = found[jo].oct;
-            String s = ip.toString();
-            if (s != printers[io].host) {
-                Serial.printf("[discovery] %s: IP %s -> %s (1:1)\n", printers[io].name.c_str(),
-                              printers[io].host.c_str(), s.c_str());
-                printers[io].host = s; char k[6]; snprintf(k, sizeof(k), "p%dh", io);
-                nvs.putString(k, s); changed = true; pLastSeen[io] = 0;
-            }
+        for (int j = 0; j < nFound; j++) {
+            if (found[j].type != PT_CREALITY) continue;
+            bool known = false;
+            for (int i = 0; i < MAX_PRINTERS; i++) if (isSerialOf(printers[i], found[j])) known = true;
+            if (!known) { nj++; jo = j; }
         }
-        nvs.end();
-        Serial.printf("[discovery] done: %d K2 on the LAN, %s\n", nFound, changed ? "IPs corrected" : "no change");
+        if (no == 1 && nj == 1) move(io, jo, "1:1");
     }
 
     // Split in two on purpose.
     //
-    // sweep() is 254 blocking connects at 150 ms each. In the loop it probed
-    // four addresses per pass - 600 ms of frozen interface, sixty-odd times in
-    // a row, every time a Creality was unreachable. It runs on the probe task
-    // now.
+    // sweep() waits on 254 addresses, per port. In the loop it was 600 ms of
+    // frozen interface, sixty-odd times in a row, every time a Creality was
+    // unreachable. It runs on the probe task now.
     //
-    // finish() stays in the loop, because reconcile() rewrites printers[].host
-    // and commits to NVS while the screens are reading that same array. The
-    // slow half moved; the half that touches shared state did not.
-    void sweep() {
-        if (st == IDLE) {
-            if (!WiFi.isConnected()) return;
-            if (lastRun && millis() - lastRun < 180000) return;       // no max 1x / 3 min
-            bool anyOff = false;
-            for (int i = 0; i < MAX_PRINTERS; i++)
-                if (printers[i].type == PT_CREALITY && !isOnline(i)) anyOff = true;
-            if (!anyOff) return;
-            base = WiFi.localIP(); nFound = 0; cur = 1; st = SWEEP;
-            lastRun = millis();
-            Serial.printf("[discovery] varrer %d.%d.%d.1-254 :9999...\n", base[0], base[1], base[2]);
+    // start() and finish() stay in the loop, because they read and rewrite
+    // printers[] and commit to NVS while the screens are reading that same
+    // array. The slow half moved; the half that touches shared state did not.
+    void start() {
+        if (st != IDLE || (lastRun && millis() - lastRun < 180000)) return;   // at most every 3 min
+        nWanted = 0;
+        for (int i = 0; i < MAX_PRINTERS; i++) {
+            const PrinterCfg& p = printers[i];
+            if (p.type != PT_CREALITY && p.type != PT_BAMBU && p.type != PT_ELEGOO
+                && p.type != PT_FF_C5 && p.type != PT_SNAPMAKER) continue;
+            // Only a printer this device is meant to reach, and cannot.
+            if (p.cloud || !pProbed[i] || printerUp(i)) continue;
+            if (!p.visible && i != selectedPrinter) continue;
+            if (p.sn.isEmpty() && p.type != PT_CREALITY) continue;   // nothing to know it by
+            wanted[nWanted++] = { p.type, wireSn(p.type, p.sn), false };
         }
-        if (st == SWEEP) {
-            // Sixteen at a time now rather than four: off the loop, the only
-            // cost is how long the sweep takes, and 254 addresses at 150 ms
-            // apiece is worth getting through.
-            for (int k = 0; k < 16 && cur <= 254; k++, cur++) {
-                IPAddress ip = base; ip[3] = cur;
-                if (ip == WiFi.localIP()) continue;
-                String sn;
-                if (probe(ip, sn) && nFound < 10) {
-                    found[nFound++] = { (uint8_t)cur, sn };
-                    Serial.printf("[discovery] K2 @ %s sn=%s\n", ip.toString().c_str(), sn.c_str());
+        if (!nWanted) return;
+        base = WiFi.localIP(); nFound = 0; nApplied = 0; cur = 1;
+        lastRun = millis() ? millis() : 1;
+        Serial.printf("[discovery] looking for %d printer(s) on %d.%d.%d.x\n", nWanted, base[0], base[1], base[2]);
+        st = SWEEP;
+    }
+
+    void sweep() {
+        if (st != SWEEP) return;
+        if (!udpOpen) {
+            udpOpen = true;
+            if (wants(PT_BAMBU))  ssdp.beginMulticast(IPAddress(239, 255, 255, 250), 2021);
+            if (wants(PT_ELEGOO)) elegoo.begin(52701);
+        }
+        if (wants(PT_ELEGOO)) {
+            IPAddress all = base; all[3] = 255;
+            elegoo.beginPacket(all, 52700);
+            elegoo.print("{\"id\":0,\"method\":7000}");
+            elegoo.endPacket();
+        }
+        const bool k2 = wants(PT_CREALITY), ff = wants(PT_FF_C5), snap = wants(PT_SNAPMAKER);
+        if (!k2 && !ff && !snap) cur = 255;                  // nobody left to knock for
+        // At most four batches a call, whatever the number of ports: the
+        // reachability probe waits behind this one.
+        for (int b = 4 / max(1, (int)k2 + ff + snap); b > 0 && cur <= 254; b--) {
+            IPAddress ip[BATCH]; int n = 0;
+            for (; n < BATCH && cur <= 254; cur++) {
+                ip[n] = base; ip[n][3] = cur;
+                if (ip[n] != WiFi.localIP()) n++;
+            }
+            for (PrinterType t : { PT_CREALITY, PT_FF_C5, PT_SNAPMAKER }) {
+                if (!(t == PT_CREALITY ? k2 : t == PT_FF_C5 ? ff : snap)) continue;
+                const uint8_t open = openOf(ip, n, ctrlPort(t));
+                for (int i = 0; i < n; i++) {
+                    if (!(open & (1 << i))) continue;
+                    if (t == PT_FF_C5) knockFlashForge(ip[i]);
+                    else if (t == PT_CREALITY) { String sn; if (probe(ip[i], sn)) hit(t, ip[i], sn); }
+                    else matchIn(t, ip[i], ask(ip[i], 7125, "GET /machine/system_info HTTP/1.1\r\nHost: " +
+                                               ip[i].toString() + "\r\nConnection: close\r\n\r\n"));
                 }
             }
-            if (cur > 254) st = RECONCILE;
+        }
+        const bool listening = (wants(PT_BAMBU) || wants(PT_ELEGOO)) && millis() - lastRun < LISTEN_MS;
+        if (cur > 254 && !listening) {
+            ssdp.stop(); elegoo.stop(); udpOpen = false;
+            st = RECONCILE;
         }
     }
 
-    void finish() { if (st == RECONCILE) { reconcile(); st = IDLE; } }
+    bool sweeping() { return st == SWEEP; }
+
+    // Called on every screen: tied to the printer list, a finished sweep waited
+    // there for somebody to open it, no other could start, and a printer that
+    // moved meanwhile was never found. Not while a sync is writing printers, or
+    // has and is not loaded yet - the positions in NVS are then not the ones in
+    // printers[], and an address would be saved under another printer.
+    void finish() {
+        if (st == IDLE || ttcloud::asyncBusy() || ttcloud::changePending()) return;
+        bySerial();
+        if (st != RECONCILE) return;
+        bySerial();                      // one found between those two lines
+        oneToOne();
+        Serial.printf("[discovery] done: %d found on the LAN\n", (int)nFound);
+        st = IDLE;
+    }
 }
 
 // ---- printer list helpers ------------------------------------------------
@@ -651,6 +866,14 @@ static bool s_apFromSettings = false;
 // setup in a language nobody at the device reads, with no way back to it.
 static bool s_apFromLang = false;
 static int  s_apShown = -1;               // -1 nothing, 0 join, 1 portal - see ST_AP
+// The portal opened because the saved network did not answer, and that network
+// may only be late: after a power cut this device is up long before the router
+// is. So ST_AP dials it again once a minute while no phone is on the portal.
+static bool     s_apRetrySaved = false;
+static bool     s_apTrying = false;       // one of those attempts is in the air
+static uint32_t s_apTryAt = 0;            // when it began, or a phone was last seen
+static const uint32_t AP_RETRY_MS     = 60000;
+static const uint32_t AP_RETRY_FOR_MS = 20000;
 
 static void startConfigAP() {
     // The QR goes up FIRST, and the radio work happens behind it.
@@ -664,6 +887,14 @@ static void startConfigAP() {
     lvgl_port::loop();
     apScreenDrawn = true;
     s_apShown = 0;
+
+    // Not after a refused password, which only the portal can fix, nor when the
+    // user opened the portal to change network. Read before beginAP(), whose
+    // own disconnect overwrites the reason.
+    s_apRetrySaved = !s_apFromSettings && !wifiSsid.isEmpty()
+                  && !wifiReasonIsAuthFailure(wifiLastDisconnectReason);
+    s_apTrying = false;
+    s_apTryAt = millis();
 
     webcfg::beginAP();
     state = ST_AP;
@@ -738,6 +969,8 @@ struct Link {
     // or another machine altogether at this position - and a link does not
     // re-read them until it dials again, which an open link never does.
     uint32_t        cfg     = 0;
+    // The probe could not see the printer when this link gave up.
+    bool            gone    = false;
 };
 
 // Everything a backend is begun with, folded into one number.
@@ -1058,9 +1291,14 @@ static void tickLink(Link& l) {
     // A minute is long enough not to hammer a machine that is genuinely off,
     // and short enough that a printer switched on comes up while its owner is
     // still in the room.
+    //
+    // Unless it was not there and the probe sees it now: its dot is green from
+    // that moment, and opening it showed "connection failed" until the minute
+    // was up. A printer that was there and refused still waits it out.
     if (l.state == LINK_GAVE_UP) {
-        if (millis() - l.startAt < LINK_GIVEUP_RETRY_MS) return;
-        l.tries = 0; l.state = LINK_IDLE;
+        const bool back = l.gone && isOnline(l.printer);
+        if (!back && millis() - l.startAt < LINK_GIVEUP_RETRY_MS) return;
+        l.tries = 0; l.state = LINK_IDLE; l.gone = false;
         Serial.printf("[link] trying %s again\n", p.name.c_str());
     }
     if (l.state == LINK_UP) { l.state = LINK_IDLE; l.tries = 0; }
@@ -1068,6 +1306,7 @@ static void tickLink(Link& l) {
 
     if (l.tries >= l.budget) {
         l.state = LINK_GAVE_UP;
+        l.gone = !p.cloud && !isOnline(l.printer);
         if (l.be) l.be->stop();
         Serial.printf("[link] gave up on %s after %u tries\n", p.name.c_str(), l.budget);
         return;
@@ -1078,9 +1317,12 @@ static void tickLink(Link& l) {
     // Measured: backend->loop() spends over a second inside a blocking TCP
     // connect for an unreachable host, in the main loop, on every screen. The
     // reachability probe runs on its own task and already knows; asking it is
-    // free. A printer never probed is still dialled - at boot the absence of a
-    // timestamp means "not looked at yet", not "not there". The attempt is
-    // still spent, so the user reaches the failure screen just as fast.
+    // free. A printer never probed waits for its first look, which comes within
+    // a second or so: at boot the absence of a timestamp means "not looked at
+    // yet", and dialling on that held the loop 2.5 s per attempt (measured).
+    // Once probed, the attempt is still spent, so the user reaches the failure
+    // screen just as fast.
+    if (!p.cloud && !pProbed[l.printer] && pProbeTask) return;
     if (!p.cloud && pProbed[l.printer] && !isOnline(l.printer)) {
         if (l.be) l.be->stop();
         l.tries++; l.startAt = millis(); l.state = LINK_TRYING;
@@ -1314,6 +1556,11 @@ static void memtestTick() {
 
 static void linkTick() {
     if (!WiFi.isConnected()) return;
+    // From here and not from the printer list: links are dialled on every
+    // screen, and tickLink() asks the probe before each one.
+    startProbeTask();
+    disc::finish();              // the sweep itself runs on the probe task
+    disc::start();
 
     // Release the dialling slot when its attempt is over - connected, gone, or
     // out of time. The timeout is the backstop: a backend that never resolves
@@ -2230,6 +2477,12 @@ void loop() {
         // notice - without this the device sits on the setup screen forever
         // while it is already online, which is exactly what it did.
         if (WiFi.status() == WL_CONNECTED) {
+            if (s_apTrying) {             // the saved network came back by itself
+                s_apTrying = false;
+                WiFi.persistent(true);
+                WiFi.setAutoReconnect(true);
+                webcfg::closeAP();
+            }
             loadCfg();                    // the portal wrote new credentials
             onWifiUp();
             screen_setup::hide();
@@ -2284,6 +2537,29 @@ void loop() {
             break;
         }
         int want = webcfg::apClients() > 0 ? 1 : 0;
+        // The saved network, again - see s_apRetrySaved. Never with a phone on
+        // the portal: the access point follows the station's channel, and an
+        // attempt would drop the phone while its owner is typing.
+        if (s_apRetrySaved) {
+            const uint32_t since = millis() - s_apTryAt;
+            if (want) {
+                if (s_apTrying) { WiFi.disconnect(); s_apTrying = false; }
+                s_apTryAt = millis();
+            } else if (s_apTrying && since > AP_RETRY_FOR_MS) {
+                WiFi.disconnect();
+                s_apTrying = false;
+            } else if (!s_apTrying && since > AP_RETRY_MS) {
+                Serial.printf("[wifi] setup open - trying '%s' again\n", wifiSsid.c_str());
+                // Not staBegin(): it drops to station mode, and the access
+                // point with it.
+                WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+                WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+                WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
+                staNoSleep();
+                s_apTrying = true;
+                s_apTryAt = millis();
+            }
+        }
         if (s_apShown != want) {
             const bool back = s_apFromSettings || s_apFromLang;
             if (want) screen_setup::showPortalReady(webcfg::url().c_str(), back);
@@ -2525,8 +2801,6 @@ void loop() {
                 for (int i = 0; i < MAX_PRINTERS; i++) pLastSeen[i] = 0;
             }
         }
-        startProbeTask();            // reachability, off the loop - see probeTaskFn
-        disc::finish();              // the sweep itself runs on the probe task
 
         {
             // A dot is green if the probe saw the printer OR a link to it is
